@@ -23,7 +23,7 @@ CORS_ORIGINS = [origin.strip() for origin in os.getenv('POTOLOK_CORS_ORIGINS', '
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=['GET','POST','PUT','PATCH','DELETE','OPTIONS'], allow_headers=['*'])
 
 TOKEN_SECRET = os.getenv('POTOLOK_ADMIN_SECRET', 'change-this-admin-secret')
-ADMIN_READ_PATHS = {'/applications/','/orders/','/products/','/services/','/clients/','/employees/','/brigades/','/installers/','/payments/','/deliveries/'}
+ADMIN_READ_PATHS = {'/applications/','/orders/','/products/','/services/','/clients/','/employees/','/brigades/','/installers/','/payments/','/deliveries/','/analytics/'}
 APPLICATION_STATUSES = {'Новая','В работе','Назначен исполнитель','Подтверждена','Выполняется','Завершена','Отменена'}
 ORDER_STATUSES = {'Новый','Ожидает оплаты','Оплачен','Собирается','Передан в доставку','Завершён','Отменён'}
 PAYMENT_STATUSES = {'Ожидает оплаты','Оплачен','Ошибка','Возврат'}
@@ -64,6 +64,11 @@ def apply_schema_compatibility():
     statements = [
         "ALTER TABLE applications ADD COLUMN IF NOT EXISTS id_installer INTEGER REFERENCES installers(id_installer)",
         "ALTER TABLE applications ADD COLUMN IF NOT EXISTS privacy_consent_at TIMESTAMP",
+        "ALTER TABLE services ADD COLUMN IF NOT EXISTS installer_payout_percent NUMERIC(5,2) NOT NULL DEFAULT 30 CHECK (installer_payout_percent BETWEEN 0 AND 100)",
+        "ALTER TABLE services ADD COLUMN IF NOT EXISTS brigade_payout_percent NUMERIC(5,2) NOT NULL DEFAULT 45 CHECK (brigade_payout_percent BETWEEN 0 AND 100)",
+        "ALTER TABLE applications ADD COLUMN IF NOT EXISTS work_price NUMERIC(10,2) CHECK (work_price >= 0)",
+        "ALTER TABLE applications ADD COLUMN IF NOT EXISTS performer_payout_percent NUMERIC(5,2) CHECK (performer_payout_percent BETWEEN 0 AND 100)",
+        "ALTER TABLE applications ADD COLUMN IF NOT EXISTS performer_payout NUMERIC(10,2) CHECK (performer_payout >= 0)",
         "ALTER TABLE services ADD COLUMN IF NOT EXISTS executor_type VARCHAR(20) NOT NULL DEFAULT 'either'",
         "ALTER TABLE services ADD COLUMN IF NOT EXISTS requires_visit BOOLEAN NOT NULL DEFAULT TRUE",
         "ALTER TABLE services ADD COLUMN IF NOT EXISTS requires_date BOOLEAN NOT NULL DEFAULT TRUE",
@@ -203,10 +208,10 @@ def create_application(payload: ApplicationIn):
         client=one(cur)
         if not client:
             cur.execute('select id_client from clients where phone=%s', (payload.number_phone,)); client=one(cur)
-        cur.execute('select id_service from services where name=%s', (payload.service,)); service=one(cur)
+        cur.execute('select id_service,base_price from services where name=%s', (payload.service,)); service=one(cur)
         if not service: raise HTTPException(400, 'Выбранная услуга не найдена')
-        cur.execute('''insert into applications(id_client,id_service,created_at,preliminary_area,installation_address,comment,status,privacy_consent_at)
-                       values (%s,%s,current_timestamp,%s,%s,%s,%s,current_timestamp) returning id_application''', (client['id_client'],service['id_service'],payload.area,payload.address,payload.comment,'Новая'))
+        cur.execute('''insert into applications(id_client,id_service,created_at,preliminary_area,installation_address,comment,status,privacy_consent_at,work_price)
+                       values (%s,%s,current_timestamp,%s,%s,%s,%s,current_timestamp,%s) returning id_application''', (client['id_client'],service['id_service'],payload.area,payload.address,payload.comment,'Новая',service['base_price']))
         app_row=one(cur); conn.commit(); return {'status':'success','id_application':app_row['id_application']}
 
 @app.post('/orders/', status_code=201)
@@ -385,6 +390,12 @@ class ServiceIn(BaseModel):
     executor_type: str = 'either'
     requires_visit: bool = True
     requires_date: bool = True
+    installer_payout_percent: Decimal = Field(default=30, ge=0, le=100, decimal_places=2)
+    brigade_payout_percent: Decimal = Field(default=45, ge=0, le=100, decimal_places=2)
+
+class FinanceIn(BaseModel):
+    work_price: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    performer_payout_percent: Decimal | None = Field(default=None, ge=0, le=100, decimal_places=2)
 
 
 def rows(sql, params=()):
@@ -400,11 +411,42 @@ def execute_returning(sql, params=()):
 def list_applications():
     return rows('''select a.*, c.full_name client_name, c.phone client_phone, c.email client_email,
                          s.name service_name, s.executor_type, s.requires_visit, s.requires_date,
+                         case when a.work_price is not null and a.performer_payout is not null then a.work_price-a.performer_payout end company_margin,
                          e.full_name employee_name, b.brigade_name, i.full_name installer_name
                   from applications a join clients c using(id_client) join services s using(id_service)
                   left join employees e using(id_employee) left join brigades b using(id_brigade)
                   left join installers i using(id_installer)
                   order by a.created_at desc''')
+
+@app.patch('/applications/{application_id}/finance')
+def update_application_finance(application_id: int, payload: FinanceIn):
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("select a.*, s.installer_payout_percent, s.brigade_payout_percent from applications a join services s using(id_service) where a.id_application=%s for update", (application_id,))
+        application = one(cur)
+        if not application: raise HTTPException(404, 'Заявка не найдена')
+        assigned = application['id_installer'] is not None or application['id_brigade'] is not None
+        percent = payload.performer_payout_percent if assigned else None
+        if assigned and percent is None:
+            percent = application['performer_payout_percent']
+            if percent is None:
+                percent = application['installer_payout_percent'] if application['id_installer'] else application['brigade_payout_percent']
+        payout = (payload.work_price * percent / 100).quantize(Decimal('0.01')) if percent is not None else None
+        cur.execute("update applications set work_price=%s,performer_payout_percent=%s,performer_payout=%s where id_application=%s returning *", (payload.work_price, percent, payout, application_id))
+        result = one(cur)
+        conn.commit()
+        return result
+
+@app.get('/analytics/')
+def analytics(date_from: date | None = None, date_to: date | None = None):
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(400, 'Начало периода позже окончания')
+    return rows("""select a.status, s.name service_name, i.full_name installer_name, b.brigade_name,
+                         a.work_price, a.performer_payout, a.created_at
+                  from applications a join services s using(id_service)
+                  left join installers i on i.id_installer=a.id_installer left join brigades b on b.id_brigade=a.id_brigade
+                  where (%s::date is null or a.created_at >= %s::date)
+                  and (%s::date is null or a.created_at < %s::date + interval '1 day')
+                  order by a.created_at desc""", (date_from,date_from,date_to,date_to))
 
 @app.patch('/applications/{application_id}/status')
 def update_application_status(application_id: int, payload: StatusIn):
@@ -427,7 +469,8 @@ def update_application_status(application_id: int, payload: StatusIn):
 def assign_application(application_id: int, payload: AssignApplicationIn):
     with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute('''select a.id_application,a.status,a.id_employee,a.id_installer,a.id_brigade,a.installation_date,
-                              s.executor_type,s.requires_visit,s.requires_date
+                              s.executor_type,s.requires_visit,s.requires_date,s.installer_payout_percent,s.brigade_payout_percent,
+                              a.work_price,a.performer_payout_percent,a.performer_payout
                        from applications a join services s using(id_service)
                        where a.id_application=%s for update''',(application_id,)); application=one(cur)
         if not application: raise HTTPException(404,'Заявка не найдена')
@@ -478,9 +521,16 @@ def assign_application(application_id: int, payload: AssignApplicationIn):
         brigade_id=payload.brigade_id
         installation_date=payload.installation_date
         if installation_date is not None and selected is None: raise HTTPException(400,'Сначала выберите исполнителя')
+        if application['status'] in {'Завершена', 'Отменена'}:
+            raise HTTPException(400, 'Назначение закрытой заявки изменить нельзя')
+        same_executor = installer_id == application['id_installer'] and brigade_id == application['id_brigade']
+        percent = (application['performer_payout_percent'] if selected and same_executor and application['performer_payout_percent'] is not None
+                   else application['installer_payout_percent'] if installer_id is not None
+                   else application['brigade_payout_percent'] if brigade_id is not None else None)
+        payout = (application['work_price'] * percent / 100).quantize(Decimal('0.01')) if percent is not None and application['work_price'] is not None else None
         status='Назначен исполнитель' if selected else ('В работе' if employee_id is not None else 'Новая')
         cur.execute('''update applications set id_employee=%s,id_installer=%s,id_brigade=%s,
-                       installation_date=%s,status=%s where id_application=%s returning *''',(employee_id,installer_id,brigade_id,installation_date,status,application_id))
+                       installation_date=%s,status=%s,performer_payout_percent=%s,performer_payout=%s where id_application=%s returning *''',(employee_id,installer_id,brigade_id,installation_date,status,percent,payout,application_id))
         result=one(cur); conn.commit(); return result
 
 @app.get('/availability/')
@@ -590,8 +640,8 @@ def list_services(): return rows('select * from services order by id_service')
 @app.post('/services/', status_code=201)
 def create_service(payload: ServiceIn):
     executor_type, requires_visit, requires_date = normalize_service_rules(payload.executor_type, payload.requires_visit, payload.requires_date)
-    return execute_returning('''insert into services(name,description,base_price,executor_type,requires_visit,requires_date)
-                                values (%s,%s,%s,%s,%s,%s) returning *''',(payload.name,payload.description,payload.base_price,executor_type,requires_visit,requires_date))
+    return execute_returning('''insert into services(name,description,base_price,executor_type,requires_visit,requires_date,installer_payout_percent,brigade_payout_percent)
+                                values (%s,%s,%s,%s,%s,%s,%s,%s) returning *''',(payload.name,payload.description,payload.base_price,executor_type,requires_visit,requires_date,payload.installer_payout_percent,payload.brigade_payout_percent))
 @app.post('/products/', status_code=201)
 def create_product(payload: ProductIn): return execute_returning('insert into products(name,description,price,stock_quantity,image) values (%s,%s,%s,%s,%s) returning *',(payload.name,payload.description,payload.price,payload.stock_quantity,payload.image))
 @app.patch('/products/{product_id}')
@@ -656,7 +706,7 @@ def update_service(service_id: int, payload: ServiceIn):
                        and status = any(%s) and (id_installer is not null or id_brigade is not null) limit 1''',(service_id,list(ACTIVE_APPLICATION_STATUSES)))
         if active: raise HTTPException(409,'Нельзя менять тип исполнителя у услуги с назначенными заявками')
     result=execute_returning('''update services set name=%s,description=%s,base_price=%s,executor_type=%s,
-                                requires_visit=%s,requires_date=%s where id_service=%s returning *''',(payload.name,payload.description,payload.base_price,executor_type,requires_visit,requires_date,service_id))
+                                requires_visit=%s,requires_date=%s,installer_payout_percent=%s,brigade_payout_percent=%s where id_service=%s returning *''',(payload.name,payload.description,payload.base_price,executor_type,requires_visit,requires_date,payload.installer_payout_percent,payload.brigade_payout_percent,service_id))
     if not result: raise HTTPException(404,'Услуга не найдена')
     return result
 
